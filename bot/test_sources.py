@@ -134,7 +134,9 @@ class SourceDeskTests(unittest.TestCase):
         with mock.patch.object(sources, "_trend_leads", return_value=[(title, url)]), mock.patch.object(
             sources, "_get", return_value=relevant
         ):
-            self.assertEqual(len(collector.collect_candidates("trends")), 1)
+            result = collector.collect_candidates("trends")
+            self.assertEqual(len(result), 1)
+            self.assertEqual(result[0]["sources"][0]["published_on"], metadata.split()[1])
         with mock.patch.object(sources, "_trend_leads", return_value=[(title, url)]), mock.patch.object(
             sources, "_get", return_value=page("2026년 사회조사 결과가 발표되었다. " * 10, metadata)
         ):

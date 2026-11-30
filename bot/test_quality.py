@@ -10,6 +10,7 @@ import main
 
 URL = "https://official.example/nova"
 QUOTE = "Nova release supports a new workflow today"
+SAMPLE_HEADINGS = ("누가 새 기능을 쓸 수 있나?", "처음 시작할 때 할 일", "변경 결과는 어디에 보이나?")
 
 
 def candidate(url=URL):
@@ -22,7 +23,7 @@ def article(category="it", quote=QUOTE, body=None):
     if body is None:
         body = (
             f"Nova release supports a new workflow today [{category} 원문]({URL}).\n\n"
-            + "\n\n".join(f"## {h}\n\n내용 [{h}]({URL})." for h in main.HEADINGS[category])
+            + "\n\n".join(f"## {h}\n\n내용 [{h}]({URL})." for h in SAMPLE_HEADINGS)
         )
     return {
         "title": "Nova workflow release: setup and result",
@@ -38,7 +39,7 @@ def article(category="it", quote=QUOTE, body=None):
 def draft(category):
     post = article(category)
     post["claims"] = [{"text": QUOTE, "passage": "S1.1"}]
-    post["body"] = "[[C1]]" + "".join(f"\n\n## {h}\n\n다음으로 확인할 점입니다." for h in main.HEADINGS[category])
+    post["body"] = "[[C1]]" + "".join(f"\n\n## {h}\n\n다음으로 확인할 점입니다." for h in SAMPLE_HEADINGS)
     return post
 
 
@@ -149,6 +150,36 @@ class EditorialTests(unittest.TestCase):
             main.assemble_draft(post, passages)
         post["body"] = "[[C1]] 변화 폭과 현재 비중을 구분해 보세요."
         self.assertIn("[원문]", main.assemble_draft(post, passages)["body"])
+
+    def test_trend_opening_and_official_release_date_are_separate(self):
+        old_stats = candidate()
+        old_stats["title"] = "2024년 소득이동통계 결과"
+        post = draft("trends")
+        post["title"] = "2024년 소득분위 이동은 무슨 뜻일까?"
+        with self.assertRaises(main.QualityHold):
+            main._candidate_sources(old_stats, "trends")
+        old_stats["sources"][0]["published_on"] = "2026-10-29"
+        client = FakeClient(post)
+        with mock.patch.object(main, "OpenAI", return_value=client):
+            result = main.generate_blog_post_v2("trends", old_stats)
+        self.assertIn("2024년", result[0])
+        self.assertIn(f"[국가데이터처 발표 자료]({URL}) · 2026년 10월 29일 공개", result[4])
+        for call in client.calls:
+            self.assertIn("2026-10-29", call["input"])
+
+    def test_statistical_article_rejects_editorial_directions_and_outline(self):
+        sources = {URL: {"excerpt": QUOTE, "title": "공식 자료"}}
+        post = article("trends")
+        with self.assertRaisesRegex(main.QualityHold, "기준 시점"):
+            main.validate_post(post, "trends", sources)
+        post["title"] = "2024년 소득분위가 올랐다는 것은 무슨 뜻일까?"
+        base = post["body"]
+        post["body"] = base + "\n\n수치를 인용할 때는 **관찰 기간, 대상 집단, 이동 방향**을 함께 적으세요."
+        with self.assertRaisesRegex(main.QualityHold, "편집 지침"):
+            main.validate_post(post, "trends", sources)
+        post["body"] = base.replace("## 누가 새 기능을 쓸 수 있나?", "## 영향과 한계 · 소득 순위와 금액 구분하기")
+        with self.assertRaisesRegex(main.QualityHold, "소제목"):
+            main.validate_post(post, "trends", sources)
 
     def test_second_slot_different_desk_and_daily_cap(self):
         self.published("life", source="https://other.example/old")
