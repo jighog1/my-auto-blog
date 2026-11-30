@@ -7,6 +7,8 @@ from urllib.parse import urlsplit, urlunsplit
 import feedparser
 import requests
 
+from sources import collect_candidates
+
 try:
     from ddgs import DDGS
 except ImportError:
