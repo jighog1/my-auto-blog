@@ -98,7 +98,7 @@ const workPosts = getWorkRelevantPosts(remainingPosts.slice(SITE.postPerIndex), 
                         href={getPath(post.id, post.filePath)}
                         class="text-sm leading-6 font-semibold hover:text-accent hover:underline"
                       >
-                        <span class="me-1 text-xs text-signal">{getCategory(post.data.category).name}</span>
+                        <span class="me-1 text-xs text-signal">{getCategory(post.data.category).name} · </span>
                         {post.data.title}
                       </a>
                     </li>
