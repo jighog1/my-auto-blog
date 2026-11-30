@@ -10,12 +10,13 @@ import Pagination from "@/components/Pagination.astro";
 import getUniqueTags from "@/utils/getUniqueTags";
 import getPostsByTag from "@/utils/getPostsByTag";
 import { SITE } from "@/config";
+import { legacyTagSlug, slugifyStr, tagIdentity } from "@/utils/slugify";
 
 export async function getStaticPaths({ paginate }: GetStaticPathsOptions) {
   const posts = await getCollection("blog");
   const tags = getUniqueTags(posts);
 
-  return tags.flatMap(({ tag, tagName }) => {
+  const canonical = tags.flatMap(({ tag, tagName }) => {
     const tagPosts = getPostsByTag(posts, tag);
 
     return paginate(tagPosts, {
@@ -24,20 +25,56 @@ export async function getStaticPaths({ paginate }: GetStaticPathsOptions) {
       pageSize: SITE.postPerPage,
     });
   });
+  const aliases = new Map<string, { tag: string; tagName: string }>();
+  const canonicalByIdentity = new Map(
+    tags.map(item => [tagIdentity(item.tagName), item])
+  );
+  posts.forEach(post =>
+    post.data.tags.forEach(name => {
+      const oldSlug = legacyTagSlug(name);
+      const canonicalTag = canonicalByIdentity.get(tagIdentity(name));
+      if (!canonicalTag) return;
+      for (const alias of [oldSlug, slugifyStr(name)]) {
+        if (
+          alias !== canonicalTag.tag &&
+          !tags.some(item => item.tag === alias)
+        ) {
+          aliases.set(alias, canonicalTag);
+        }
+      }
+    })
+  );
+  const legacy = [...aliases].flatMap(([oldSlug, alias]) =>
+    paginate(getPostsByTag(posts, alias.tag), {
+      params: { tag: oldSlug },
+      props: { tagName: alias.tagName, canonicalTag: alias.tag },
+      pageSize: SITE.postPerPage,
+    })
+  );
+  return [...canonical, ...legacy];
 }
 
-const params = Astro.params;
-const { tag } = params;
 const { page, tagName } = Astro.props;
+const canonicalTag = (
+  Astro.props as typeof Astro.props & { canonicalTag?: string }
+).canonicalTag;
 ---
 
-<Layout title={`${tagName} 주제 | ${SITE.title}`}>
+<Layout
+  title={`${tagName} 주제 | ${SITE.title}`}
+  description={`‘${tagName}’와 관련된 fivejh 글을 모았습니다.`}
+  canonicalURL={canonicalTag
+    ? new URL(
+        `${import.meta.env.BASE_URL}tags/${canonicalTag}/${page.currentPage > 1 ? page.currentPage + "/" : ""}`,
+        Astro.site
+      ).href
+    : undefined}
+>
   <Header />
   <Main
     pageTitle={[`주제: `, `${tagName}`]}
-    pageDesc={`‘${tagName}’와 관련된 AI 브리핑을 모았습니다.`}
+    pageDesc={`‘${tagName}’와 관련된 글을 모았습니다.`}
   >
-    <h1 slot="title">{`주제: ${tag}`}</h1>
     <ul>
       {page.data.map(data => <Card {...data} />)}
     </ul>

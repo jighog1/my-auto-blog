@@ -12,6 +12,7 @@ const hasNonLatin = (str: string): boolean => /[^\x00-\x7F]/.test(str);
  * - For strings with non-Latin characters: use lodash.kebabcase (preserves non-Latin chars)
  */
 export const slugifyStr = (str: string): string => {
+  str = str.trim().replace(/\s+/g, " ");
   if (hasNonLatin(str)) {
     // Preserve non-Latin characters (e.g., Burmese, Chinese, etc.)
     return kebabcase(str);
@@ -21,3 +22,11 @@ export const slugifyStr = (str: string): string => {
 };
 
 export const slugifyAll = (arr: string[]) => arr.map(str => slugifyStr(str));
+
+export const normalizeTag = (tag: string) => tag.trim().replace(/\s+/g, " ");
+export const tagIdentity = (tag: string) =>
+  normalizeTag(tag).replace(/\s/g, "").toLocaleLowerCase();
+
+// Keep paths generated before whitespace normalization available.
+export const legacyTagSlug = (str: string): string =>
+  hasNonLatin(str) ? kebabcase(str) : slugify(str, { lower: true });

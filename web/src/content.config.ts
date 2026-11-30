@@ -13,6 +13,7 @@ const blog = defineCollection({
       pubDatetime: z.date(),
       modDatetime: z.date().optional().nullable(),
       title: z.string(),
+      category: z.enum(["it", "life", "trends"]).default("it"),
       featured: z.boolean().optional(),
       draft: z.boolean().optional(),
       aiGenerated: z.boolean().default(false),

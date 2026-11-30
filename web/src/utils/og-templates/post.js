@@ -1,6 +1,7 @@
 import satori from "satori";
 import { SITE } from "@/config";
 import loadGoogleFonts from "../loadGoogleFont";
+import { getCategory } from "../categories";
 
 export default async post => {
   const author =
@@ -11,7 +12,11 @@ export default async post => {
     month: "long",
     day: "numeric",
   }).format(post.data.pubDatetime);
-  const fontText = `AI BRIEFING${SITE.title}${SITE.tagline}${post.data.title}${author}${date}`;
+  const categoryLabel =
+    post.data.category === "it"
+      ? "AI 브리핑룸 · IT"
+      : getCategory(post.data.category).name;
+  const fontText = `${categoryLabel}${SITE.title}${SITE.tagline}${post.data.title}${author}${date}`;
 
   return satori(
     {
@@ -48,7 +53,7 @@ export default async post => {
                   type: "span",
                   props: {
                     style: { color: "#62676f" },
-                    children: "AI BRIEFING",
+                    children: categoryLabel,
                   },
                 },
               ],
