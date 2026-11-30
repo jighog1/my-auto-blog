@@ -16,6 +16,55 @@ def page(content, metadata=""):
 
 
 class SourceDeskTests(unittest.TestCase):
+    def test_authority_is_positive_and_desk_specific(self):
+        self.assertTrue(collector.is_approved_source("it", "https://docs.github.com/en/copilot/how-tos/example"))
+        self.assertTrue(collector.is_approved_source("it", "https://docs.python.org/3/library/typing.html"))
+        self.assertTrue(collector.is_approved_source("it", "https://blog.python.org/2026/11/python-3160-alpha-2-is-now-available/"))
+        self.assertFalse(collector.is_approved_source("it", "https://github.blog/changelog/"))
+        self.assertFalse(collector.is_approved_source("trends", "https://docs.github.com/en/copilot/how-tos/example"))
+        for url in ("https://example.com/nov-24-travel-diary", "https://example.com/nov-26-pressure-sensor", "https://example.com/nov-28-clothing-removal"):
+            self.assertFalse(collector.is_approved_source("it", url))
+
+    def test_outage_differs_from_no_current_event(self):
+        with mock.patch.object(sources, "_get", return_value=None):
+            with self.assertRaises(collector.SourceUnavailable):
+                collector.collect_candidates("life")
+            with self.assertRaises(collector.SourceUnavailable):
+                collector.collect_candidates("trends")
+            with self.assertRaises(collector.SourceUnavailable):
+                collector.collect_candidates("it")
+        old = (date.today() - timedelta(days=8)).isoformat()
+        listing = f'<h1>서울축제</h1><a href="/festival/main/festivalView.do?festacode=991">지난 행사 기간 {old} ~ {old}</a>'
+        with mock.patch.object(sources, "_get", return_value=listing):
+            self.assertEqual(collector.collect_candidates("life"), [])
+
+    def test_approved_document_body_is_preserved_and_excerpt_is_bounded(self):
+        url = "https://docs.github.com/en/copilot/how-tos/example"
+        raw = '<html><nav>Unrelated navigation</nav><div class="markdown-body">GitHub Copilot repository instructions tell Copilot how to work in this repository. ' + ('Repository owners can configure custom instructions for code review. ' * 30) + '</div></html>'
+        with mock.patch.object(sources, "_get", return_value=raw):
+            excerpt = collector.fetch_source_excerpt(url, max_chars=180)
+        self.assertEqual(len(excerpt), 180)
+        self.assertTrue(excerpt.startswith("GitHub Copilot repository instructions"))
+        self.assertNotIn("Unrelated navigation", excerpt)
+
+    def test_redirect_and_malformed_content_are_not_evidence(self):
+        class Response:
+            url = "https://unrelated.example/article"
+            headers = {"Content-Type": "text/html"}
+            encoding = "utf-8"
+
+            def raise_for_status(self):
+                pass
+
+            def iter_content(self, chunk_size):
+                yield b"<article>unrelated</article>"
+
+        with mock.patch.object(sources.requests, "get", return_value=Response()):
+            self.assertIsNone(sources._get("https://github.blog/changelog/2026-11-25-example"))
+        url = "https://github.blog/changelog/2026-11-25-example"
+        with mock.patch.object(sources, "_it_leads", return_value=[("Example article", url)]), mock.patch.object(sources, "_get", return_value="<html><nav>Example article only</nav></html>"):
+            self.assertEqual(collector.collect_candidates("it"), [])
+
     def test_november_pollution_is_rejected_and_official_source_survives(self):
         official = "https://github.blog/changelog/2026-11-25-copilot-code-review-billing-will-default-to-the-organization"
         travel = "https://example.com/november-travel-diary"
@@ -78,6 +127,11 @@ class SourceDeskTests(unittest.TestCase):
             sources, "_get", return_value=page("2026년 사회조사 결과가 발표되었다. " * 10, metadata)
         ):
             self.assertEqual(collector.collect_candidates("trends"), [])
+        hidden_comparison = page("2026년 사회조사 결과의 조사 범위와 방법을 설명한다. " * 60 + relevant, metadata)
+        with mock.patch.object(sources, "_trend_leads", return_value=[(title, url)]), mock.patch.object(
+            sources, "_get", return_value=hidden_comparison
+        ):
+            self.assertEqual(collector.collect_candidates("trends"), [])
 
     def test_unknown_desk_and_excluded_url_fail_closed(self):
         self.assertEqual(collector.collect_candidates("other"), [])
@@ -89,7 +143,10 @@ class SourceDeskTests(unittest.TestCase):
 
     def test_operator_note_has_provenance_and_is_not_a_source(self):
         url = "https://github.blog/changelog/2026-11-25-example"
-        record = [{"category": "it", "url": url, "author": "editor", "observed_at": "2026-11-25", "text": "Checked the configuration screen."}]
+        record = [
+            {"category": "it", "url": url, "author": "editor", "observed_at": "2026-11-25", "text": "Checked the configuration screen."},
+            {"category": "it", "url": "https://github.blog/changelog/2026-11-25-future", "author": "editor", "observed_at": "2099-01-01", "text": "Future observation."},
+        ]
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".json") as stream:
             json.dump(record, stream)
             stream.flush()
@@ -97,6 +154,7 @@ class SourceDeskTests(unittest.TestCase):
                 notes = sources._operator_notes("it")
         self.assertIn("editor, 2026-11-25", notes[url])
         self.assertIn("출처 아님", notes[url])
+        self.assertEqual(len(notes), 1)
 
 
 if __name__ == "__main__":

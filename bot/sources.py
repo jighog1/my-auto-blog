@@ -1,11 +1,12 @@
 """Small, first-party editorial desks. A feed item is a lead, never evidence."""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
 import json
 import logging
 import os
 import re
+from zoneinfo import ZoneInfo
 from urllib.parse import urljoin, urlsplit
 
 import feedparser
@@ -13,6 +14,7 @@ import requests
 
 
 IT_FEED = "https://github.blog/changelog/feed/"
+PYTHON_FEED = "https://blog.python.org/feeds/posts/default"
 LIFE_LIST = "https://festival.seoul.go.kr/festival/seasonal/list.do"
 TRENDS_LIST = (
     "https://mods.go.kr/board.es?bid=a103010601&mid=a10301060100&"
@@ -20,11 +22,43 @@ TRENDS_LIST = (
 )
 HEADERS = {"User-Agent": "my-auto-blog/1.0 (+https://fivejh.com)"}
 TIMEOUT = (4, 8)
-MAX_BYTES = 500_000
+MAX_BYTES = 850_000
 MAX_LEADS = 12
 MAX_FETCHES = 6
 LIFE_WINDOW = timedelta(days=45)
 TREND_WINDOW = timedelta(days=75)
+IT_WINDOW = timedelta(days=30)
+
+
+class SourceUnavailable(RuntimeError):
+    """The desk's upstream could not be read; it was not an empty editorial day."""
+
+
+def _today():
+    return datetime.now(ZoneInfo("Asia/Seoul")).date()
+
+
+def is_approved_source(category, url):
+    """Positive publisher and page paths for direct, category-specific evidence."""
+    from collector import normalize_source_url
+
+    url = normalize_source_url(url)
+    if not url:
+        return False
+    parts = urlsplit(url)
+    host, path = parts.hostname, parts.path
+    if category == "it":
+        return (
+            host == "github.blog" and bool(re.fullmatch(r"/changelog/20\d\d-[^/]+", path))
+            or host == "blog.python.org" and bool(re.fullmatch(r"/20\d\d/\d\d/[^/]+/?", path))
+            or host == "docs.github.com" and path.startswith("/en/")
+            or host == "docs.python.org" and path.startswith("/3/")
+        )
+    if category == "life":
+        return host == "festival.seoul.go.kr" and path == "/festival/main/festivalView.do" and bool(re.fullmatch(r"festacode=\d+", parts.query))
+    if category == "trends":
+        return host in {"mods.go.kr", "www.mods.go.kr"} and path == "/board.es" and "act=view" in parts.query and "list_no=" in parts.query
+    return False
 
 
 class PageText(HTMLParser):
@@ -48,7 +82,7 @@ class PageText(HTMLParser):
             self.skip = 1
         elif self.depth:
             self.depth += 1
-        elif self.container is None or self.container in classes:
+        elif self.container is None or self.container in classes or self.container == attrs.get("id") or self.container == tag:
             self.depth = 1
 
     def handle_endtag(self, tag):
@@ -94,7 +128,7 @@ def _get(url):
     if urlsplit(response.url).hostname != urlsplit(url).hostname:
         return None
     kind = response.headers.get("Content-Type", "").lower()
-    if kind and not ("html" in kind or "xml" in kind or "rss" in kind):
+    if kind and not ("html" in kind or "xml" in kind or "rss" in kind or (url == PYTHON_FEED and "octet-stream" in kind)):
         return None
     chunks, size = [], 0
     for chunk in response.iter_content(chunk_size=16384):
@@ -104,7 +138,8 @@ def _get(url):
         if size > MAX_BYTES:
             return None
         chunks.append(chunk)
-    return b"".join(chunks).decode(response.encoding or "utf-8", errors="replace")
+    encoding = response.encoding if "charset=" in kind else "utf-8"
+    return b"".join(chunks).decode(encoding or "utf-8", errors="replace")
 
 
 def _text(raw, container=None):
@@ -154,32 +189,54 @@ def _operator_notes(category):
         if not url or not all(isinstance(x, str) and x.strip() for x in (author, observed, text)):
             continue
         try:
-            date.fromisoformat(observed)
+            observed_date = date.fromisoformat(observed)
         except ValueError:
+            continue
+        if observed_date > _today():
             continue
         notes[url] = f"운영자 메모 ({author.strip()}, {observed.strip()}; 관찰 기록, 출처 아님): {text.strip()[:900]}"
     return notes
 
 
 def _it_leads():
-    raw = _get(IT_FEED)
-    if not raw:
-        return []
-    feed = feedparser.parse(raw)
-    if feed.bozo:
-        return []
+    groups, healthy = [], 0
+    for feed_url in (IT_FEED, PYTHON_FEED):
+        try:
+            raw = _get(feed_url)
+            if not raw:
+                continue
+            feed = feedparser.parse(raw)
+            if feed.bozo or not feed.entries:
+                continue
+            healthy += 1
+            group = []
+            for entry in feed.entries[:MAX_LEADS // 2]:
+                title, url = entry.get("title", ""), entry.get("link", "")
+                published = entry.get("published_parsed")
+                if not published or not title or not is_approved_source("it", url):
+                    continue
+                if feed_url == PYTHON_FEED and not re.search(r"Python\s+\d+\.\d+", title, re.IGNORECASE):
+                    continue
+                posted = date(*published[:3])
+                if _today() - IT_WINDOW <= posted <= _today():
+                    group.append((title, url))
+            groups.append(group)
+        except (requests.RequestException, ValueError) as error:
+            logging.warning("IT feed unavailable %s: %s", feed_url, error)
+    if not healthy:
+        raise SourceUnavailable("All IT publisher feeds unavailable")
     leads = []
-    for entry in feed.entries[:MAX_LEADS]:
-        title, url = entry.get("title", ""), entry.get("link", "")
-        if url.startswith("https://github.blog/changelog/") and title:
-            leads.append((title, url))
-    return leads
+    for index in range(max((len(group) for group in groups), default=0)):
+        for group in groups:
+            if index < len(group):
+                leads.append(group[index])
+    return leads[:MAX_LEADS]
 
 
 def _life_leads():
     raw = _get(LIFE_LIST)
-    if not raw:
-        return []
+    if not raw or "서울축제" not in raw:
+        raise SourceUnavailable("Seoul festival listing unavailable")
     leads, seen = [], set()
     for text, href in _links(raw):
         if not re.fullmatch(r"/festival/main/festivalView.do\?festacode=\d+", href):
@@ -195,7 +252,7 @@ def _life_leads():
             end = date.fromisoformat(match[2])
         except ValueError:
             continue
-        if date.today() <= end <= date.today() + LIFE_WINDOW:
+        if _today() <= end <= _today() + LIFE_WINDOW:
             title = text.split(" 기간", 1)[0]
             leads.append((title, url))
         if len(leads) >= MAX_LEADS:
@@ -205,20 +262,43 @@ def _life_leads():
 
 def _trend_leads():
     raw = _get(TRENDS_LIST)
-    if not raw:
-        return []
+    if not raw or "국가데이터처" not in raw:
+        raise SourceUnavailable("Statistics release listing unavailable")
     leads = []
     for title, href in _links(raw):
         match = re.search(r"/board\.es\?[^'\"]*act=view[^'\"]*list_no=\d+[^'\"]*", href)
-        if not match or not title or any(
-            word in title for word in ("사망", "질병", "범죄", "의료", "자살", "금융", "주식")
-        ):
+        if not match or not title or any(word in title for word in ("사망원인", "자살")):
             continue
         url = urljoin(TRENDS_LIST, match.group().split("&ref_bid=", 1)[0])
         leads.append((title, url))
         if len(leads) >= MAX_LEADS:
             break
     return leads
+
+
+def fetch_source_excerpt(category, url, max_chars=1800):
+    """Return article text only for an approved direct page, never a feed snippet."""
+    if not is_approved_source(category, url):
+        return None
+    try:
+        raw = _get(url)
+    except (requests.RequestException, ValueError):
+        return None
+    if not raw:
+        return None
+    parts = urlsplit(url)
+    container = (
+        "editorial-typography" if parts.hostname == "github.blog"
+        else "prose" if parts.hostname == "blog.python.org"
+        else "markdown-body" if parts.hostname == "docs.github.com"
+        else "bodywrapper" if parts.hostname == "docs.python.org"
+        else "sub-detail" if category == "life"
+        else "board_content"
+    )
+    body = _text(raw, container)
+    if parts.hostname == "github.blog":
+        body = body.split(" Related Posts ", 1)[0]
+    return body[:max_chars] if len(body) >= 120 else None
 
 
 def collect_candidates(category, excluded_urls=(), limit=5):
@@ -234,17 +314,12 @@ def collect_candidates(category, excluded_urls=(), limit=5):
     try:
         leads = desks[category]()
     except (requests.RequestException, ValueError) as error:
-        logging.warning("Desk %s unavailable: %s", category, error)
-        return []
+        raise SourceUnavailable(f"Desk {category} unavailable: {error}") from error
     for title, url in leads[:MAX_LEADS]:
         url = normalize_source_url(url)
         if not url or url in excluded or url in seen:
             continue
-        if not {
-            "it": url.startswith("https://github.blog/changelog/"),
-            "life": url.startswith("https://festival.seoul.go.kr/festival/main/festivalView.do?festacode="),
-            "trends": url.startswith("https://mods.go.kr/board.es?") and "act=view" in url,
-        }[category]:
+        if not is_approved_source(category, url) or (category == "it" and "docs." in url):
             continue
         seen.add(url)
         if len(seen) > MAX_FETCHES:
@@ -256,16 +331,23 @@ def collect_candidates(category, excluded_urls=(), limit=5):
             continue
         if not raw:
             continue
-        container = {"it": "editorial-typography", "life": "sub-detail", "trends": "board_content"}[category]
+        container = (
+            "editorial-typography" if category == "it" and urlsplit(url).hostname == "github.blog"
+            else "prose" if category == "it"
+            else "sub-detail" if category == "life"
+            else "board_content"
+        )
         body = _text(raw, container)
         if category == "it":
             body = body.split(" Related Posts ", 1)[0]
+        # Eligibility must be justified by exactly the excerpt passed to the writer.
+        body = body[:1800]
         if len(body) < 160 or not _relevant(title, body, minimum=1 if category == "trends" else 2):
             continue
         if category == "life":
             dates = re.findall(r"20\d\d-\d\d-\d\d", body)
             try:
-                current_event = any(date.today() <= date.fromisoformat(d) <= date.today() + LIFE_WINDOW for d in dates)
+                current_event = any(_today() <= date.fromisoformat(d) <= _today() + LIFE_WINDOW for d in dates)
             except ValueError:
                 current_event = False
             if not current_event:
@@ -276,7 +358,7 @@ def collect_candidates(category, excluded_urls=(), limit=5):
             metadata = _text(raw, "bv_t")
             posted = re.search(r"게시일\s*(20\d\d-\d\d-\d\d)", metadata)
             try:
-                current_release = bool(posted) and date.today() - TREND_WINDOW <= date.fromisoformat(posted[1]) <= date.today()
+                current_release = bool(posted) and _today() - TREND_WINDOW <= date.fromisoformat(posted[1]) <= _today()
             except ValueError:
                 current_release = False
             if not current_release:
