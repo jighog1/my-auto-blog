@@ -12,6 +12,7 @@ const { currentPost, allPosts } = Astro.props;
 
 // Prefer the same subject, then other articles in the section.
 const currentTags = new Set(currentPost.data.tags.map(tagIdentity));
+currentTags.delete(tagIdentity("IT/AI/Security"));
 const relatedPosts = allPosts
   .filter(post => post.id !== currentPost.id && !post.data.draft)
   .map(post => {
