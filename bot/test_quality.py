@@ -35,6 +35,13 @@ def article(category="it", quote=QUOTE, body=None):
     }
 
 
+def draft(category):
+    post = article(category)
+    post["claims"] = [{"text": QUOTE, "passage": "S1.1"}]
+    post["body"] = "[[C1]]" + "".join(f"\n\n## {h}\n\n다음으로 확인할 점입니다." for h in main.HEADINGS[category])
+    return post
+
+
 class FakeClient:
     def __init__(self, output=None, error=None, verdict=None):
         self.calls = []
@@ -95,7 +102,7 @@ class EditorialTests(unittest.TestCase):
             return json.load(stream)
 
     def test_run_generates_category_frontmatter_and_atomic_report(self):
-        client = FakeClient(article("life"))
+        client = FakeClient(draft("life"))
         with (
             mock.patch.object(main.collector, "collect_candidates", return_value=[candidate()], create=True) as collect,
             mock.patch.object(main, "OpenAI", return_value=client),
@@ -110,17 +117,33 @@ class EditorialTests(unittest.TestCase):
         self.assertIn("category: life", saved)
         self.assertIn("evidence:", saved)
         self.assertIn(QUOTE, saved)
-        self.assertEqual(saved.count(URL), 1 + 3 + 1 + 1)
+        self.assertEqual(saved.count(URL), 3)
         self.excerpt_mock.assert_not_called()
         frontmatter = yaml.safe_load(saved.split("---", 2)[1])
-        self.assertEqual(frontmatter["evidence"], [{"text": QUOTE, "quote": QUOTE, "url": URL}])
+        self.assertEqual(frontmatter["evidence"], [{"text": QUOTE, "quote": candidate()["sources"][0]["excerpt"], "url": URL}])
         self.assertEqual(self.read_report()["status"], "generated")
         self.assertEqual(self.read_report()["category"], "life")
+
+    def test_draft_cannot_substitute_an_unknown_passage_or_unused_claim(self):
+        passages = main.source_passages({URL: {"excerpt": (QUOTE + ". ") * 30}})
+        self.assertGreater(len(passages), 1)
+        self.assertTrue(all(p["quote"] in (QUOTE + ". ") * 30 for p in passages.values()))
+        post = draft("it")
+        post["claims"][0]["passage"] = "S9.9"
+        with self.assertRaisesRegex(main.QualityHold, "원문 대목"):
+            main.assemble_draft(post, passages)
+        post["claims"][0]["passage"] = "S1.1"
+        post["body"] = "사실 문장의 위치가 없습니다."
+        with self.assertRaisesRegex(main.QualityHold, "본문에 연결되지"):
+            main.assemble_draft(post, passages)
+        post["body"] = "[[C2]]"
+        with self.assertRaisesRegex(main.QualityHold, "존재하지 않는"):
+            main.assemble_draft(post, passages)
 
     def test_second_slot_different_desk_and_daily_cap(self):
         self.published("life", source="https://other.example/old")
         self.assertEqual(main.desk_order(main.get_recent_posts_info())[0], "it")
-        client = FakeClient(article("it"))
+        client = FakeClient(draft("it"))
         with (
             mock.patch.object(main.collector, "collect_candidates", return_value=[candidate()], create=True) as collect,
             mock.patch.object(main, "OpenAI", return_value=client),
