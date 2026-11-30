@@ -2,8 +2,8 @@ name: Auto Blog Poster
 
 on:
   schedule:
-    # 월·수·금 UTC 22:00(KST 다음 날 오전 7시) 실행
-    - cron: "0 22 * * 1,3,5"
+    # 매일 한국 시간 07:17, 19:17에 한 편씩 생성 시도 (cron은 UTC)
+    - cron: "17 10,22 * * *"
   workflow_dispatch:
 
 concurrency:
