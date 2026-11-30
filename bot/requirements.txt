@@ -3,3 +3,4 @@ requests
 python-dotenv
 feedparser
 ddgs==9.14.4
+PyYAML>=6,<7

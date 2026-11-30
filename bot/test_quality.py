@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from unittest import mock
+import yaml
 
 import main
 
@@ -13,7 +14,7 @@ QUOTE = "Nova release supports a new workflow today"
 
 def candidate(url=URL):
     return {"title": "Nova workflow release", "sources": [
-        {"url": url, "title": "Nova workflow release", "excerpt": "untrusted snippet"}
+        {"url": url, "title": "Nova workflow release", "excerpt": QUOTE + " and more details from the official site."}
     ]}
 
 
@@ -35,17 +36,21 @@ def article(category="it", quote=QUOTE, body=None):
 
 
 class FakeClient:
-    def __init__(self, output=None, error=None):
+    def __init__(self, output=None, error=None, verdict=None):
         self.calls = []
         self.output = output
         self.error = error
+        self.verdict = verdict or {"supported": True, "relevant": True,
+                                   "complete": True, "safe": True, "reason": "verified"}
         self.responses = self
 
     def create(self, **kwargs):
         self.calls.append(kwargs)
         if self.error:
             raise self.error
-        return type("Response", (), {"output_text": json.dumps(self.output, ensure_ascii=False)})()
+        result = (self.output if kwargs["text"]["format"]["name"] == "blog_post"
+                  and self.output is not None else self.verdict)
+        return type("Response", (), {"output_text": json.dumps(result, ensure_ascii=False)})()
 
 
 class EditorialTests(unittest.TestCase):
@@ -65,11 +70,14 @@ class EditorialTests(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
         self.excerpt = mock.patch.object(main.collector, "fetch_source_excerpt", return_value=QUOTE + " and more details from the official site.")
-        self.excerpt.start()
+        self.excerpt_mock = self.excerpt.start()
         self.addCleanup(self.excerpt.stop)
+        self.approved = mock.patch.object(main.collector, "is_approved_source", return_value=True, create=True)
+        self.approved.start()
+        self.addCleanup(self.approved.stop)
 
-    def published(self, category=None, run_id=None, source=URL, draft=False):
-        now = datetime.datetime.now(datetime.timezone.utc)
+    def published(self, category=None, run_id=None, source=URL, draft=False, days_ago=0):
+        now = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days_ago)
         name = f"post-{len(os.listdir(self.blog))}.md"
         with open(os.path.join(self.blog, name), "w", encoding="utf-8") as stream:
             stream.write(
@@ -100,7 +108,12 @@ class EditorialTests(unittest.TestCase):
         with open(path, encoding="utf-8") as stream:
             saved = stream.read()
         self.assertIn("category: life", saved)
-        self.assertEqual(saved.count(URL), 1 + 3 + 1)
+        self.assertIn("evidence:", saved)
+        self.assertIn(QUOTE, saved)
+        self.assertEqual(saved.count(URL), 1 + 3 + 1 + 1)
+        self.excerpt_mock.assert_not_called()
+        frontmatter = yaml.safe_load(saved.split("---", 2)[1])
+        self.assertEqual(frontmatter["evidence"], [{"text": QUOTE, "quote": QUOTE, "url": URL}])
         self.assertEqual(self.read_report()["status"], "generated")
         self.assertEqual(self.read_report()["category"], "life")
 
@@ -149,6 +162,50 @@ class EditorialTests(unittest.TestCase):
         openai.assert_not_called()
         self.assertEqual(self.read_report()["attempts"][0]["status"], "held")
 
+    def test_recent_source_excluded_and_authority_checked(self):
+        self.published("it", source="https://other.example/old")
+        with mock.patch.object(main.collector, "collect_candidates", return_value=[], create=True) as collect:
+            main.run()
+        excluded = collect.call_args.kwargs["excluded_urls"]
+        self.assertIn("https://other.example/old", excluded)
+        self.approved.stop()
+        with mock.patch.object(main.collector, "is_approved_source", return_value=False, create=True):
+            with self.assertRaisesRegex(main.QualityHold, "원문"):
+                main._candidate_sources(candidate(), "it")
+
+    def test_old_history_does_not_control_recent_desk_or_source_window(self):
+        for _ in range(3):
+            self.published("life", source="https://old.example/page", days_ago=30)
+        self.assertEqual(main.desk_order(main.get_recent_posts_info())[0], "it")
+        with mock.patch.object(main.collector, "collect_candidates", return_value=[], create=True) as collect:
+            main.run()
+        self.assertNotIn("https://old.example/page", collect.call_args.kwargs["excluded_urls"])
+
+    def test_model_budget_holds_after_six_calls(self):
+        client = FakeClient({"category": "wrong"})
+        with (
+            mock.patch.object(main.collector, "collect_candidates", return_value=[candidate()] * 5, create=True),
+            mock.patch.object(main, "OpenAI", return_value=client),
+        ):
+            self.assertIsNone(main.run())
+        self.assertEqual(len(client.calls), main.MAX_MODEL_CALLS_PER_RUN)
+        self.assertIn("예산", self.read_report()["reason"])
+
+    def test_unavailable_desks_report_failure_without_provider_text(self):
+        class SourceUnavailable(Exception):
+            pass
+
+        with (
+            mock.patch.object(main.collector, "SourceUnavailable", SourceUnavailable, create=True),
+            mock.patch.object(main.collector, "collect_candidates", side_effect=SourceUnavailable("secret endpoint"), create=True),
+        ):
+            with self.assertRaises(RuntimeError):
+                main.run()
+        payload = self.read_report()
+        self.assertEqual(payload["status"], "failed")
+        self.assertEqual(len(payload["attempts"]), 3)
+        self.assertNotIn("secret", json.dumps(payload))
+
     def test_unretrieved_quote_and_arbitrary_link_fail_closed(self):
         sources = {URL: {"excerpt": QUOTE + " and more details", "title": "Nova"}}
         with self.assertRaisesRegex(main.QualityHold, "원문"):
@@ -158,26 +215,66 @@ class EditorialTests(unittest.TestCase):
         with self.assertRaisesRegex(main.QualityHold, "승인되지 않은"):
             main.validate_post(invented, "it", sources)
 
-    def test_off_topic_quote_and_unchecked_sentence_are_held(self):
+    def test_semantic_review_rejects_inverted_claims(self):
         sources = {URL: {"excerpt": QUOTE + " and more details", "title": "Nova"}}
         off_topic = article("it")
         off_topic["title"] = "Unrelated sensor travel pressure update"
-        with self.assertRaisesRegex(main.QualityHold, "관련되지"):
-            main.validate_post(off_topic, "it", sources)
-        extra = article("it")
-        extra["body"] = extra["body"].replace(
-            "today [it 원문]", "today. A completely invented capability ships on every device worldwide and guarantees perfect results for all users in every country without any setup or limitation [it 원문]"
-        )
-        with self.assertRaisesRegex(main.QualityHold, "확인되지 않은 설명"):
-            main.validate_post(extra, "it", sources)
+        main.validate_post(off_topic, "it", sources)
+        client = FakeClient(verdict={"supported": False, "relevant": False,
+                                     "complete": False, "safe": True, "reason": "inverted"})
+        with self.assertRaisesRegex(main.QualityHold, "독립 근거 검토"):
+            main.review_evidence(client, main.ModelBudget(), off_topic, "it", sources)
+
+    def test_cross_language_claim_passes_deterministic_checks(self):
+        sources = {URL: {"excerpt": "The festival opens on Saturday at nine in the morning.",
+                         "title": "Official festival hours"}}
+        translated = article("life", quote="The festival opens on Saturday at nine in the morning.")
+        translated["claims"][0]["text"] = "축제는 토요일 오전 9시에 문을 엽니다"
+        translated["body"] = translated["body"].replace(QUOTE, translated["claims"][0]["text"])
+        main.validate_post(translated, "life", sources)
+
+    def test_operator_observation_requires_note(self):
+        sources = {URL: {"excerpt": QUOTE + " and more details", "title": "Nova"}}
+        observed = article("life")
+        observed["body"] += "\n\n운영자가 직접 방문했습니다."
+        with self.assertRaisesRegex(main.QualityHold, "방문 전"):
+            main.validate_post(observed, "life", sources)
+        main.validate_post(observed, "life", sources,
+                           operator_note="운영자 메모 (홍길동, 2026-11-30): 직접 관찰")
+
+    def test_unsafe_html_and_markdown_embeds_are_held(self):
+        sources = {URL: {"excerpt": QUOTE + " and more details", "title": "Nova"}}
+        for snippet in ("<iframe src='https://evil.example'></iframe>",
+                        "![tracking pixel](https://evil.example/pixel)",
+                        "[click](javascript:alert(1))",
+                        "[click][target]\n\n[target]: javascript:alert(1)"):
+            unsafe = article("it")
+            unsafe["body"] += "\n\n" + snippet
+            with self.subTest(snippet=snippet), self.assertRaises(main.QualityHold):
+                main.validate_post(unsafe, "it", sources)
+
+    def test_yaml_roundtrip_and_invalid_tags(self):
+        evidence = [{"text": QUOTE, "quote": 'Nova says: "yes"', "url": URL}]
+        path = main.save_post('Nova: "new" workflow', "Summary", ["Nova", "workflow", "setup"],
+                              "it", "Body", [URL], "What changed?", evidence)
+        with open(path, encoding="utf-8") as stream:
+            metadata = yaml.safe_load(stream.read().split("---", 2)[1])
+        self.assertEqual(metadata["title"], 'Nova: "new" workflow')
+        self.assertEqual(metadata["evidence"], evidence)
+        self.assertEqual(main.get_recent_posts_info()[0]["source_urls"], [URL])
+        invalid = article("it")
+        invalid["tags"] = ["Nova", "Nova", "<script>"]
+        with self.assertRaisesRegex(main.QualityHold, "태그"):
+            main.validate_post(invalid, "it", {URL: {"excerpt": QUOTE, "title": "Nova"}})
 
     def test_skipped_desk_is_reported_before_successful_desk(self):
         with (
             mock.patch.object(main.collector, "collect_candidates", return_value=[candidate()], create=True),
             mock.patch.object(main, "generate_blog_post_v2", side_effect=[
                 main.QualityHold("근거 부족"),
-                ("Nova workflow release: setup and result", "요약", ["Nova"], "trends",
-                 "본문\n\n## 참고자료\n\n- " + URL, [URL], "무엇이 달라졌나요?"),
+                ("Nova workflow release: setup and result", "요약", ["Nova", "workflow", "change"], "trends",
+                 "본문\n\n## 참고자료\n\n- " + URL, [URL], "무엇이 달라졌나요?",
+                 [{"text": QUOTE, "quote": QUOTE, "url": URL}]),
             ]),
         ):
             self.assertIsNotNone(main.run())
