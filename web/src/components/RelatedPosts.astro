@@ -1,6 +1,7 @@
 ---
 import type { CollectionEntry } from "astro:content";
 import Card from "./Card.astro";
+import { tagIdentity } from "@/utils/slugify";
 
 export interface Props {
   currentPost: CollectionEntry<"blog">;
@@ -9,17 +10,28 @@ export interface Props {
 
 const { currentPost, allPosts } = Astro.props;
 
-// 태그가 유사한 문서 찾기
+// Prefer the same subject, then other articles in the section.
+const currentTags = new Set(currentPost.data.tags.map(tagIdentity));
+currentTags.delete(tagIdentity("IT/AI/Security"));
 const relatedPosts = allPosts
-  .filter(post => post.id !== currentPost.id)
+  .filter(post => post.id !== currentPost.id && !post.data.draft)
   .map(post => {
     const commonTags = post.data.tags.filter(tag =>
-      currentPost.data.tags.includes(tag)
+      currentTags.has(tagIdentity(tag))
     );
-    return { ...post, score: commonTags.length };
+    return {
+      ...post,
+      score:
+        commonTags.length * 3 +
+        (post.data.category === currentPost.data.category ? 1 : 0),
+    };
   })
   .filter(post => post.score > 0)
-  .sort((a, b) => b.score - a.score)
+  .sort(
+    (a, b) =>
+      b.score - a.score ||
+      b.data.pubDatetime.getTime() - a.data.pubDatetime.getTime()
+  )
   .slice(0, 3);
 ---
 

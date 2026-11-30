@@ -29,7 +29,7 @@ export default async () =>
                 fontSize: 26,
                 fontWeight: 700,
               },
-              children: "AI BRIEFING ROOM",
+              children: "fivejh",
             },
           },
           {
@@ -73,10 +73,7 @@ export default async () =>
                 fontSize: 24,
                 color: "#62676f",
               },
-              children: [
-                "30초 핵심 · 업무 적용 · 원문 확인",
-                new URL(SITE.website).hostname,
-              ],
+              children: ["IT · 일상 · 트렌드", new URL(SITE.website).hostname],
             },
           },
         ],
@@ -87,11 +84,11 @@ export default async () =>
       height: 630,
       embedFont: true,
       fonts: await loadGoogleFonts(
-        "AI BRIEFING ROOM" +
+        "fivejh" +
           SITE.title +
           SITE.tagline +
           SITE.website +
-          "30초 핵심 · 업무 적용 · 원문 확인"
+          "IT · 일상 · 트렌드"
       ),
     }
   );

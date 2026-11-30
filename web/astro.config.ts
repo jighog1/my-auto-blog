@@ -33,6 +33,18 @@ function remarkMermaidBlocks() {
   };
 }
 
+function remarkRemoveRepeatedBrief() {
+  return (tree: Root) => {
+    const first = tree.children[0];
+    if (first?.type !== "blockquote") return;
+    const content = JSON.stringify(first);
+    if (!content.includes("[!IMPORTANT]") || !content.includes("한 줄 브리핑"))
+      return;
+    tree.children.shift();
+    if (tree.children[0]?.type === "thematicBreak") tree.children.shift();
+  };
+}
+
 // https://astro.build/config
 export default defineConfig({
   site: SITE.website,
@@ -45,6 +57,7 @@ export default defineConfig({
   markdown: {
     processor: unified({
       remarkPlugins: [
+        remarkRemoveRepeatedBrief,
         remarkMermaidBlocks,
         remarkToc,
         [remarkCollapse, { test: "Table of contents" }],

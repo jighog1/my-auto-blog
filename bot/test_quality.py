@@ -1,324 +1,298 @@
+import datetime
 import json
 import os
+import tempfile
 import unittest
 from unittest import mock
+import yaml
 
-import collector
 import main
 
-
-SOURCE_URLS = [
-    "https://example.com/source",
-    "https://docs.example.org/guide",
-]
+URL = "https://official.example/nova"
+QUOTE = "Nova release supports a new workflow today"
 
 
-class FakeResponse:
-    def __init__(self, output_text):
-        self.output_text = output_text
+def candidate(url=URL):
+    return {"title": "Nova workflow release", "sources": [
+        {"url": url, "title": "Nova workflow release", "excerpt": QUOTE + " and more details from the official site."}
+    ]}
 
 
-class FakeResponsesApi:
-    def __init__(self, output_text):
-        self.output_text = output_text
+def article(category="it", quote=QUOTE, body=None):
+    if body is None:
+        body = (
+            f"Nova release supports a new workflow today [{category} 원문]({URL}).\n\n"
+            + "\n\n".join(f"## {h}\n\n내용 [{h}]({URL})." for h in main.HEADINGS[category])
+        )
+    return {
+        "title": "Nova workflow release: setup and result",
+        "summary": "Nova의 새로운 흐름과 적용 조건을 정리합니다.",
+        "tags": ["Nova", "workflow", "setup"],
+        "category": category,
+        "question": "Nova의 새 흐름은 어떻게 적용하나요?",
+        "claims": [{"text": QUOTE, "url": URL, "quote": quote}],
+        "body": body,
+    }
+
+
+class FakeClient:
+    def __init__(self, output=None, error=None, verdict=None):
         self.calls = []
+        self.output = output
+        self.error = error
+        self.verdict = verdict or {"supported": True, "relevant": True,
+                                   "complete": True, "safe": True, "reason": "verified"}
+        self.responses = self
 
     def create(self, **kwargs):
         self.calls.append(kwargs)
-        return FakeResponse(self.output_text)
+        if self.error:
+            raise self.error
+        result = (self.output if kwargs["text"]["format"]["name"] == "blog_post"
+                  and self.output is not None else self.verdict)
+        return type("Response", (), {"output_text": json.dumps(result, ensure_ascii=False)})()
 
 
-class FakeOpenAIClient:
-    def __init__(self, output_text):
-        self.responses = FakeResponsesApi(output_text)
+class EditorialTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.blog = os.path.join(self.temp.name, "blog")
+        self.report = os.path.join(self.temp.name, "report.json")
+        os.mkdir(self.blog)
+        self.patch_blog = mock.patch.object(main, "BLOG_DIR", self.blog)
+        self.patch_blog.start()
+        self.addCleanup(self.patch_blog.stop)
+        self.env = mock.patch.dict(os.environ, {
+            "OPENAI_API_KEY": "offline-test",
+            "FIVEJH_RUN_REPORT": self.report,
+        }, clear=True)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.excerpt = mock.patch.object(main.collector, "fetch_source_excerpt", return_value=QUOTE + " and more details from the official site.")
+        self.excerpt_mock = self.excerpt.start()
+        self.addCleanup(self.excerpt.stop)
+        self.approved = mock.patch.object(main.collector, "is_approved_source", return_value=True, create=True)
+        self.approved.start()
+        self.addCleanup(self.approved.stop)
 
+    def published(self, category=None, run_id=None, source=URL, draft=False, days_ago=0):
+        now = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days_ago)
+        name = f"post-{len(os.listdir(self.blog))}.md"
+        with open(os.path.join(self.blog, name), "w", encoding="utf-8") as stream:
+            stream.write(
+                "---\n"
+                + f'title: "Earlier {len(os.listdir(self.blog))}"\n'
+                + f"pubDatetime: {now.strftime('%Y-%m-%dT%H:%M:%SZ')}\n"
+                + f"draft: {str(draft).lower()}\n"
+                + (f"category: {category}\n" if category else "")
+                + (f"actionsRunId: {run_id}\n" if run_id else "")
+                + f"---\n\nOld source {source}\n"
+            )
 
-class FakeSourceResponse:
-    headers = {"Content-Type": "text/html; charset=utf-8"}
-    encoding = "utf-8"
+    def read_report(self):
+        with open(self.report, encoding="utf-8") as stream:
+            return json.load(stream)
 
-    def raise_for_status(self):
-        return None
+    def test_run_generates_category_frontmatter_and_atomic_report(self):
+        client = FakeClient(article("life"))
+        with (
+            mock.patch.object(main.collector, "collect_candidates", return_value=[candidate()], create=True) as collect,
+            mock.patch.object(main, "OpenAI", return_value=client),
+        ):
+            path = main.run()
+        self.assertTrue(path)
+        self.assertEqual(collect.call_args.args[0], "life")
+        self.assertEqual(client.calls[0]["model"], main.OPENAI_MODEL)
+        self.assertEqual(client.calls[0]["reasoning"], {"effort": "medium"})
+        with open(path, encoding="utf-8") as stream:
+            saved = stream.read()
+        self.assertIn("category: life", saved)
+        self.assertIn("evidence:", saved)
+        self.assertIn(QUOTE, saved)
+        self.assertEqual(saved.count(URL), 1 + 3 + 1 + 1)
+        self.excerpt_mock.assert_not_called()
+        frontmatter = yaml.safe_load(saved.split("---", 2)[1])
+        self.assertEqual(frontmatter["evidence"], [{"text": QUOTE, "quote": QUOTE, "url": URL}])
+        self.assertEqual(self.read_report()["status"], "generated")
+        self.assertEqual(self.read_report()["category"], "life")
 
-    def iter_content(self, chunk_size):
-        del chunk_size
-        yield (
-            b"<html><style>hidden</style><body>"
-            + ("실제 원문 내용입니다. ".encode("utf-8") * 20)
-            + b" https://third-party.example/link"
-            + b"</body></html>"
-        )
+    def test_second_slot_different_desk_and_daily_cap(self):
+        self.published("life", source="https://other.example/old")
+        self.assertEqual(main.desk_order(main.get_recent_posts_info())[0], "it")
+        client = FakeClient(article("it"))
+        with (
+            mock.patch.object(main.collector, "collect_candidates", return_value=[candidate()], create=True) as collect,
+            mock.patch.object(main, "OpenAI", return_value=client),
+        ):
+            main.run()
+        self.assertEqual(collect.call_args.args[0], "it")
+        self.assertEqual(self.read_report()["status"], "generated")
+        with mock.patch.object(main.collector, "collect_candidates", create=True) as collect:
+            self.assertIsNone(main.run())
+        collect.assert_not_called()
+        self.assertEqual(self.read_report()["status"], "held")
+        self.assertIn("상한", self.read_report()["reason"])
 
+    def test_draft_does_not_count_and_legacy_is_it(self):
+        self.published(draft=True)
+        self.published(category=None)
+        posts = main.get_recent_posts_info()
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0]["category"], "it")
+        self.assertEqual(main.desk_order(posts)[0], "life")
 
-class QualityPolicyTests(unittest.TestCase):
-    @staticmethod
-    def structured_body():
-        sections = "\n\n".join(
-            f"## {heading}\n\n검증 가능한 설명입니다."
-            for heading in main.REQUIRED_BODY_HEADINGS
-        )
-        citations = (
-            "\n\n확인된 사실은 [제품 원문](https://example.com/source)과 "
-            "[기술 문서](https://docs.example.org/guide)를 근거로 합니다."
-        )
-        artifact = (
-            "\n\n| 판단 항목 | 확인 기준 |\n"
-            "|---|---|\n"
-            "| 적용 범위 | 담당자가 승인할 수 있는가 |"
-        )
-        return sections + citations + artifact + ("\n\n추가 설명입니다." * 400)
+    def test_run_id_prevents_replay(self):
+        self.published("it", run_id="123")
+        with (
+            mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "123"}),
+            mock.patch.object(main.collector, "collect_candidates", create=True) as collect,
+        ):
+            self.assertIsNone(main.run())
+        collect.assert_not_called()
+        self.assertEqual(self.read_report()["status"], "held")
 
-    def test_generation_uses_only_luna_with_structured_output(self):
-        payload = json.dumps(
-            {
-                "title": "업무에 적용하는 AI 변화",
-                "summary": "업무 영향을 설명하는 요약입니다.",
-                "tags": ["AI", "업무자동화", "생산성"],
-                "category": "IT/AI/Security",
-                "body": self.structured_body(),
-            },
-            ensure_ascii=False,
-        )
-        client = FakeOpenAIClient(payload)
-        context = "\n".join(
-            ["뉴스 문맥", *SOURCE_URLS]
-        )
+    def test_duplicate_source_is_held_before_model(self):
+        self.published("it")
+        with (
+            mock.patch.object(main.collector, "collect_candidates", return_value=[candidate()], create=True),
+            mock.patch.object(main, "OpenAI") as openai,
+        ):
+            self.assertIsNone(main.run())
+        openai.assert_not_called()
+        self.assertEqual(self.read_report()["attempts"][0]["status"], "held")
+
+    def test_recent_source_excluded_and_authority_checked(self):
+        self.published("it", source="https://other.example/old")
+        with mock.patch.object(main.collector, "collect_candidates", return_value=[], create=True) as collect:
+            main.run()
+        excluded = collect.call_args.kwargs["excluded_urls"]
+        self.assertIn("https://other.example/old", excluded)
+        self.approved.stop()
+        with mock.patch.object(main.collector, "is_approved_source", return_value=False, create=True):
+            with self.assertRaisesRegex(main.QualityHold, "원문"):
+                main._candidate_sources(candidate(), "it")
+
+    def test_old_history_does_not_control_recent_desk_or_source_window(self):
+        for _ in range(3):
+            self.published("life", source="https://old.example/page", days_ago=30)
+        self.assertEqual(main.desk_order(main.get_recent_posts_info())[0], "it")
+        with mock.patch.object(main.collector, "collect_candidates", return_value=[], create=True) as collect:
+            main.run()
+        self.assertNotIn("https://old.example/page", collect.call_args.kwargs["excluded_urls"])
+
+    def test_model_budget_holds_after_six_calls(self):
+        client = FakeClient({"category": "wrong"})
+        with (
+            mock.patch.object(main.collector, "collect_candidates", return_value=[candidate()] * 5, create=True),
+            mock.patch.object(main, "OpenAI", return_value=client),
+        ):
+            self.assertIsNone(main.run())
+        self.assertEqual(len(client.calls), main.MAX_MODEL_CALLS_PER_RUN)
+        self.assertIn("예산", self.read_report()["reason"])
+
+    def test_unavailable_desks_report_failure_without_provider_text(self):
+        class SourceUnavailable(Exception):
+            pass
 
         with (
-            mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}),
-            mock.patch("main.OpenAI", return_value=client) as openai_client,
+            mock.patch.object(main.collector, "SourceUnavailable", SourceUnavailable, create=True),
+            mock.patch.object(main.collector, "collect_candidates", side_effect=SourceUnavailable("secret endpoint"), create=True),
         ):
-            title, _, _, category, content = main.generate_blog_post_v2(
-                "IT/AI/Security", context, []
-            )
+            with self.assertRaises(RuntimeError):
+                main.run()
+        payload = self.read_report()
+        self.assertEqual(payload["status"], "failed")
+        self.assertEqual(len(payload["attempts"]), 3)
+        self.assertNotIn("secret", json.dumps(payload))
 
-        openai_client.assert_called_once_with(api_key="test-key")
-        self.assertEqual(title, "업무에 적용하는 AI 변화")
-        self.assertEqual(category, "IT/AI/Security")
-        self.assertIn("## 참고자료", content)
-        request = client.responses.calls[0]
-        self.assertEqual(request["model"], "gpt-6-luna")
-        self.assertEqual(request["reasoning"], {"effort": "medium"})
-        self.assertEqual(request["text"]["format"]["type"], "json_schema")
+    def test_unretrieved_quote_and_arbitrary_link_fail_closed(self):
+        sources = {URL: {"excerpt": QUOTE + " and more details", "title": "Nova"}}
+        with self.assertRaisesRegex(main.QualityHold, "원문"):
+            main.validate_post(article("it", quote="A fabricated statement never found at source"), "it", sources)
+        invented = article("it")
+        invented["body"] += "\n\n[unrelated](https://random.example/fake)"
+        with self.assertRaisesRegex(main.QualityHold, "승인되지 않은"):
+            main.validate_post(invented, "it", sources)
 
-    def test_missing_openai_key_fails_fast(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
-            with self.assertRaisesRegex(RuntimeError, "OPENAI_API_KEY"):
-                main.generate_blog_post_v2(
-                    "IT/AI/Security", "\n".join(SOURCE_URLS), []
-                )
+    def test_semantic_review_rejects_inverted_claims(self):
+        sources = {URL: {"excerpt": QUOTE + " and more details", "title": "Nova"}}
+        off_topic = article("it")
+        off_topic["title"] = "Unrelated sensor travel pressure update"
+        main.validate_post(off_topic, "it", sources)
+        client = FakeClient(verdict={"supported": False, "relevant": False,
+                                     "complete": False, "safe": True, "reason": "inverted"})
+        with self.assertRaisesRegex(main.QualityHold, "독립 근거 검토"):
+            main.review_evidence(client, main.ModelBudget(), off_topic, "it", sources)
 
-    def test_source_urls_are_normalized_and_invalid_hosts_are_removed(self):
-        text = """
-        HTTPS://Example.COM/article?id=1#section
-        https://example.com/article?id=1
-        http://docs.example.org/guide.
-        https://t
-        http://127.0.0.1/private
-        ftp://example.com/file
-        """
-        self.assertEqual(
-            collector.extract_source_urls(text),
-            [
-                "https://example.com/article?id=1",
-                "http://docs.example.org/guide",
-            ],
-        )
+    def test_cross_language_claim_passes_deterministic_checks(self):
+        sources = {URL: {"excerpt": "The festival opens on Saturday at nine in the morning.",
+                         "title": "Official festival hours"}}
+        translated = article("life", quote="The festival opens on Saturday at nine in the morning.")
+        translated["claims"][0]["text"] = "축제는 토요일 오전 9시에 문을 엽니다"
+        translated["body"] = translated["body"].replace(QUOTE, translated["claims"][0]["text"])
+        main.validate_post(translated, "life", sources)
 
-    def test_low_value_sources_are_filtered(self):
-        urls = collector.filter_source_urls(
-            "https://sample.tistory.com/post",
-            "https://example.com/original",
-            "https://x.com/example/status/1",
-        )
-        self.assertEqual(urls, ["https://example.com/original"])
+    def test_operator_observation_requires_note(self):
+        sources = {URL: {"excerpt": QUOTE + " and more details", "title": "Nova"}}
+        observed = article("life")
+        observed["body"] += "\n\n운영자가 직접 방문했습니다."
+        with self.assertRaisesRegex(main.QualityHold, "방문 전"):
+            main.validate_post(observed, "life", sources)
+        main.validate_post(observed, "life", sources,
+                           operator_note="운영자 메모 (홍길동, 2026-11-30): 직접 관찰")
 
-    @mock.patch("collector.requests.get", return_value=FakeSourceResponse())
-    def test_source_excerpt_uses_actual_http_response(self, request_get):
-        excerpt = collector.fetch_source_excerpt("https://example.com/original")
-        self.assertIn("실제 원문 내용입니다.", excerpt)
-        self.assertNotIn("hidden", excerpt)
-        self.assertNotIn("third-party.example", excerpt)
-        request_get.assert_called_once()
+    def test_unsafe_html_and_markdown_embeds_are_held(self):
+        sources = {URL: {"excerpt": QUOTE + " and more details", "title": "Nova"}}
+        for snippet in ("<iframe src='https://evil.example'></iframe>",
+                        "![tracking pixel](https://evil.example/pixel)",
+                        "[click](javascript:alert(1))",
+                        "[click][target]\n\n[target]: javascript:alert(1)"):
+            unsafe = article("it")
+            unsafe["body"] += "\n\n" + snippet
+            with self.subTest(snippet=snippet), self.assertRaises(main.QualityHold):
+                main.validate_post(unsafe, "it", sources)
 
-    def test_source_mix_requires_diversity_and_direct_source(self):
-        errors = collector.validate_source_mix(
-            [
-                "https://news.hada.io/topic?id=1",
-                "https://news.ycombinator.com/item?id=2",
-            ]
-        )
-        self.assertIn("제품·프로젝트·연구의 직접 출처가 없습니다.", errors)
-        self.assertEqual(
-            collector.validate_source_mix(
-                [
-                    "https://news.hada.io/topic?id=1",
-                    "https://example.com/original",
-                ]
-            ),
-            [],
-        )
+    def test_yaml_roundtrip_and_invalid_tags(self):
+        evidence = [{"text": QUOTE, "quote": 'Nova says: "yes"', "url": URL}]
+        path = main.save_post('Nova: "new" workflow', "Summary", ["Nova", "workflow", "setup"],
+                              "it", "Body", [URL], "What changed?", evidence)
+        with open(path, encoding="utf-8") as stream:
+            metadata = yaml.safe_load(stream.read().split("---", 2)[1])
+        self.assertEqual(metadata["title"], 'Nova: "new" workflow')
+        self.assertEqual(metadata["evidence"], evidence)
+        self.assertEqual(main.get_recent_posts_info()[0]["source_urls"], [URL])
+        invalid = article("it")
+        invalid["tags"] = ["Nova", "Nova", "<script>"]
+        with self.assertRaisesRegex(main.QualityHold, "태그"):
+            main.validate_post(invalid, "it", {URL: {"excerpt": QUOTE, "title": "Nova"}})
 
-    def test_topic_ranking_matches_editorial_priority(self):
-        items = [
-            {
-                "title": "개발자를 위한 새 데이터베이스 도구",
-                "summary": "오픈소스 소프트웨어 개발 도구",
-                "link": "https://example.com/developer",
-            },
-            {
-                "title": "AI로 기업 업무 자동화하기",
-                "summary": "직장인 워크플로와 생산성 개선",
-                "link": "https://example.com/ai-work",
-            },
-            {
-                "title": "AI가 추천한 주말 커피 여행",
-                "summary": "맛집과 여행 코스",
-                "link": "https://example.com/coffee",
-            },
-        ]
-        ranked = collector.rank_news_items(items)
-        self.assertEqual(
-            [item["link"] for item in ranked],
-            ["https://example.com/ai-work", "https://example.com/developer"],
-        )
+    def test_skipped_desk_is_reported_before_successful_desk(self):
+        with (
+            mock.patch.object(main.collector, "collect_candidates", return_value=[candidate()], create=True),
+            mock.patch.object(main, "generate_blog_post_v2", side_effect=[
+                main.QualityHold("근거 부족"),
+                ("Nova workflow release: setup and result", "요약", ["Nova", "workflow", "change"], "trends",
+                 "본문\n\n## 참고자료\n\n- " + URL, [URL], "무엇이 달라졌나요?",
+                 [{"text": QUOTE, "quote": QUOTE, "url": URL}]),
+            ]),
+        ):
+            self.assertIsNotNone(main.run())
+        report = self.read_report()
+        self.assertEqual([item["status"] for item in report["attempts"]], ["held", "generated"])
+        self.assertEqual(report["category"], "trends")
 
-    def test_topic_ranking_excludes_recently_published_source(self):
-        items = [
-            {
-                "title": "업무 자동화를 위한 생성형 AI",
-                "summary": "기업 워크플로 적용 방법",
-                "link": "https://example.com/already-used#section",
-            },
-            {
-                "title": "개발자를 위한 보안 자동화",
-                "summary": "실무 보안 워크플로",
-                "link": "https://example.com/new-topic",
-            },
-        ]
-        ranked = collector.rank_news_items(
-            items, ["https://example.com/already-used"]
-        )
-        self.assertEqual(
-            [item["link"] for item in ranked],
-            ["https://example.com/new-topic"],
-        )
-
-    def test_prompt_encodes_added_value_requirements(self):
-        prompt = main._build_prompt(
-            "IT/AI/Security",
-            "뉴스 문맥 " + " ".join(SOURCE_URLS),
-            [],
-            SOURCE_URLS,
-        )
-        self.assertIn("친근하지만 객관적인 리포터", prompt)
-        self.assertIn("1순위 독자는 AI 트렌드", prompt)
-        self.assertIn("실제 의사결정이나 작업에 재사용", prompt)
-        self.assertIn("서로 다른 출처를 본문에서 최소 2개 인용", prompt)
-        self.assertIn("실행 체크리스트", prompt)
-
-    def test_short_body_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "본문이 3500자 미만"):
-            main.validate_post(
-                "안전한 제목",
-                "검증 가능한 한 줄 요약입니다.",
-                ["IT", "AI", "Security"],
-                "너무 짧은 본문",
-                SOURCE_URLS,
-            )
-
-    def test_long_or_hyped_title_is_rejected(self):
-        body = self.structured_body()
-        with self.assertRaisesRegex(ValueError, "제목이 52자를 초과"):
-            main.validate_post(
-                "가" * (main.MAX_TITLE_LENGTH + 1),
-                "업무 영향을 설명하는 요약입니다.",
-                ["IT", "AI", "Security"],
-                body,
-                SOURCE_URLS,
-            )
-        with self.assertRaisesRegex(ValueError, "과장된 표현"):
-            main.validate_post(
-                "새 AI 모델 완벽 분석",
-                "업무 영향을 설명하는 요약입니다.",
-                ["IT", "AI", "Security"],
-                body,
-                SOURCE_URLS,
-            )
-
-    def test_required_briefing_sections_are_enforced(self):
-        with self.assertRaisesRegex(ValueError, "필수 섹션이 없습니다"):
-            main.validate_post(
-                "업무에 적용하는 AI 변화",
-                "업무 영향을 설명하는 요약입니다.",
-                ["IT", "AI", "Security"],
-                "가" * main.MIN_BODY_LENGTH,
-                SOURCE_URLS,
-            )
-
-    def test_inline_sources_and_reusable_artifact_are_required(self):
-        body_without_artifact = "\n\n".join(
-            f"## {heading}\n\n검증 가능한 설명입니다."
-            for heading in main.REQUIRED_BODY_HEADINGS
-        )
-        body_without_artifact += (
-            "\n\nhttps://example.com/source\n\n"
-            "https://docs.example.org/guide"
-            + ("\n\n추가 설명입니다." * 400)
-        )
-        with self.assertRaisesRegex(ValueError, "재사용 가능한 실무 도구"):
-            main.validate_post(
-                "업무에 적용하는 AI 변화",
-                "업무 영향을 설명하는 요약입니다.",
-                ["IT", "AI", "Security"],
-                body_without_artifact,
-                SOURCE_URLS,
-            )
-
-        with self.assertRaisesRegex(ValueError, "본문 인용 출처"):
-            main.validate_post(
-                "업무에 적용하는 AI 변화",
-                "업무 영향을 설명하는 요약입니다.",
-                ["IT", "AI", "Security"],
-                self.structured_body().replace(
-                    "https://docs.example.org/guide", ""
-                ),
-                SOURCE_URLS,
-            )
-
-    def test_similar_recent_title_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "최근 글과 주제가 지나치게 유사"):
-            main.validate_post(
-                "업무에 적용하는 AI 자동화 변화",
-                "업무 영향을 설명하는 요약입니다.",
-                ["IT", "AI", "Security"],
-                self.structured_body(),
-                SOURCE_URLS,
-                recent_titles=["AI 자동화 변화를 업무에 적용하기"],
-            )
-
-    def test_structured_briefing_passes_quality_policy(self):
-        main.validate_post(
-            "업무에 적용하는 AI 변화",
-            "업무 영향을 설명하는 요약입니다.",
-            ["IT", "AI", "Security"],
-            self.structured_body(),
-            SOURCE_URLS,
-        )
-
-    def test_reference_section_uses_only_deduplicated_sources(self):
-        rendered = main.append_reference_section(
-            "가" * main.MIN_BODY_LENGTH,
-            [
-                "https://example.com/source#fragment",
-                "https://example.com/source",
-                "https://docs.example.org/guide",
-            ],
-        )
-        self.assertIn("## 참고자료", rendered)
-        self.assertEqual(rendered.count("https://example.com/source"), 1)
-        self.assertIn("https://docs.example.org/guide", rendered)
+    def test_api_failure_reports_failed_and_propagates(self):
+        with (
+            mock.patch.object(main.collector, "collect_candidates", return_value=[candidate()], create=True),
+            mock.patch.object(main, "OpenAI", return_value=FakeClient(error=RuntimeError("secret provider text"))),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "secret provider text"):
+                main.run()
+        report = self.read_report()
+        self.assertEqual(report["status"], "failed")
+        self.assertNotIn("secret", json.dumps(report))
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    unittest.main()

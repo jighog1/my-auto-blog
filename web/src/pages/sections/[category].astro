@@ -1,0 +1,60 @@
+---
+import { getCollection } from "astro:content";
+import type { GetStaticPaths } from "astro";
+import Main from "@/layouts/Main.astro";
+import Layout from "@/layouts/Layout.astro";
+import Header from "@/components/Header.astro";
+import Footer from "@/components/Footer.astro";
+import Card from "@/components/Card.astro";
+import getSortedPosts from "@/utils/getSortedPosts";
+import { categories, getCategory, type CategoryId } from "@/utils/categories";
+import { SITE } from "@/config";
+
+export const getStaticPaths = (() =>
+  categories.map(category => ({
+    params: { category: category.id },
+  }))) satisfies GetStaticPaths;
+
+const category = getCategory(Astro.params.category as CategoryId);
+const posts = getSortedPosts(
+  await getCollection(
+    "blog",
+    ({ data }) => !data.draft && data.category === category.id
+  )
+);
+---
+
+<Layout
+  title={`${category.name} | ${SITE.title}`}
+  description={category.description}
+>
+  <Header />
+  <Main pageTitle={category.name} pageDesc={category.description}>
+    {
+      posts.length ? (
+        <ul>
+          {posts.map(post => (
+            <Card {...post} />
+          ))}
+        </ul>
+      ) : (
+        <div class="rounded-xl border border-border bg-surface p-6 sm:p-8">
+          <p class="font-semibold">
+            아직 {category.name} 분야의 글이 없습니다.
+          </p>
+          <p class="mt-2 text-sm leading-6 text-muted-foreground">
+            확인할 만한 자료가 모이면 이곳에 글을 발행합니다. 그동안 다른 분야의
+            글을 둘러보세요.
+          </p>
+          <a
+            href={`${import.meta.env.BASE_URL}posts/`}
+            class="mt-4 inline-block font-semibold text-accent underline-offset-4 hover:underline"
+          >
+            전체 글 보기 →
+          </a>
+        </div>
+      )
+    }
+  </Main>
+  <Footer />
+</Layout>

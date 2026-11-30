@@ -5,20 +5,26 @@ import Header from "@/components/Header.astro";
 import Footer from "@/components/Footer.astro";
 import LinkButton from "@/components/LinkButton.astro";
 import Card from "@/components/Card.astro";
-import RecentPostsSlider from "@/components/RecentPostsSlider.astro";
 import getSortedPosts from "@/utils/getSortedPosts";
 import { getWorkRelevantPosts } from "@/utils/getWorkRelevantPosts";
 import IconArrowRight from "@/assets/icons/IconArrowRight.svg";
 import { getPath } from "@/utils/getPath";
 import { SITE } from "@/config";
+import { categories, getCategory } from "@/utils/categories";
 
 const posts = await getCollection("blog");
 
-const sortedPosts = getSortedPosts(posts);
-const publishedPosts = sortedPosts.filter(({ data }) => !data.draft);
-const featuredPosts = publishedPosts.slice(0, 3);
-const workPosts = getWorkRelevantPosts(publishedPosts, 3);
-const latestPosts = publishedPosts.slice(0, SITE.postPerIndex);
+const publishedPosts = getSortedPosts(posts);
+const leadPost = publishedPosts[0];
+const headlinePosts = categories
+  .filter(category => category.id !== leadPost?.data.category)
+  .flatMap(category =>
+    publishedPosts.filter(post => post.data.category === category.id).slice(0, 1)
+  );
+const headlineIds = new Set([leadPost?.id, ...headlinePosts.map(post => post.id)]);
+const remainingPosts = publishedPosts.filter(post => !headlineIds.has(post.id));
+const latestPosts = remainingPosts.slice(0, SITE.postPerIndex);
+const workPosts = getWorkRelevantPosts(remainingPosts.slice(SITE.postPerIndex), 3);
 ---
 
 <Layout>
@@ -29,28 +35,123 @@ const latestPosts = publishedPosts.slice(0, SITE.postPerIndex);
     data-base-url={import.meta.env.BASE_URL}
     class="app-layout"
   >
-    <h1 class="sr-only">AI 브리핑룸 최근 글과 전체 아티클</h1>
-
-    <RecentPostsSlider posts={featuredPosts} />
+    <section
+      class="border-b border-border py-8 sm:py-12"
+      aria-labelledby="home-heading"
+    >
+      <h1
+        id="home-heading"
+        class="mt-2 text-3xl font-black tracking-[-0.04em] sm:text-5xl"
+      >
+        일과 생활의 새 소식
+      </h1>
+      <p
+        class="mt-3 max-w-2xl text-sm leading-6 text-muted-foreground sm:text-base"
+      >
+        {SITE.desc}
+      </p>
+      <nav aria-label="분야별 글" class="mt-5 flex flex-wrap gap-2">
+        {
+          categories.map(category => (
+            <a
+              href={`${import.meta.env.BASE_URL}sections/${category.id}/`}
+              class="rounded-full border border-border bg-surface px-4 py-2 text-sm font-semibold hover:border-accent hover:text-accent"
+            >
+              {category.name} 글
+            </a>
+          ))
+        }
+      </nav>
+      {
+        leadPost && (
+          <div class="mt-7 grid gap-5 border-t border-border pt-6 sm:grid-cols-[minmax(0,1fr)_minmax(13rem,.7fr)] sm:gap-8">
+            <div>
+              <p class="text-xs font-bold text-signal">
+                최근 글 ·{" "}
+                {
+                  categories.find(
+                    category => category.id === leadPost.data.category
+                  )?.name
+                }
+              </p>
+              <h2 class="mt-2 text-2xl leading-snug font-extrabold tracking-[-0.03em] sm:text-3xl">
+                <a
+                  href={getPath(leadPost.id, leadPost.filePath)}
+                  class="hover:text-accent hover:underline"
+                >
+                  {leadPost.data.title}
+                </a>
+              </h2>
+              <p class="mt-2 line-clamp-2 text-sm leading-6 text-muted-foreground">
+                {leadPost.data.description}
+              </p>
+            </div>
+            {headlinePosts.length > 0 && (
+              <div class="border-t border-border pt-4 sm:border-s sm:border-t-0 sm:ps-6 sm:pt-0">
+                <p class="mb-2 text-xs font-bold text-muted-foreground">
+                  다른 분야의 최근 글
+                </p>
+                <ul class="divide-y divide-border">
+                  {headlinePosts.map(post => (
+                    <li class="py-2 first:pt-0">
+                      <a
+                        href={getPath(post.id, post.filePath)}
+                        class="text-sm leading-6 font-semibold hover:text-accent hover:underline"
+                      >
+                        <span class="me-1 text-xs text-signal">{getCategory(post.data.category).name}</span>
+                        {post.data.title}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )
+      }
+    </section>
 
     {
       latestPosts.length > 0 && (
         <div class="grid items-start gap-12 py-12 sm:py-16 lg:grid-cols-[minmax(0,1fr)_18rem] lg:gap-10 xl:grid-cols-[minmax(0,1fr)_20rem] xl:gap-14">
+          <section
+            id="recent-posts"
+            class="min-w-0 lg:col-start-1 lg:row-start-1"
+          >
+            <div class="mb-5 flex items-end justify-between gap-4">
+              <div>
+                <h2 class="text-3xl font-extrabold tracking-[-0.035em] sm:text-4xl">
+                  전체 아티클
+                </h2>
+              </div>
+              <LinkButton
+                href={`${import.meta.env.BASE_URL}posts/`}
+                class="shrink-0 text-sm font-semibold text-accent"
+              >
+                전체 글
+                <IconArrowRight class="inline-block rtl:-rotate-180" />
+              </LinkButton>
+            </div>
+            <ul>
+              {latestPosts.map(data => (
+                <Card variant="h3" {...data} />
+              ))}
+            </ul>
+          </section>
           {workPosts.length > 0 && (
             <aside
               id="work-briefing"
               class="rounded-xl bg-muted p-5 sm:p-6 lg:sticky lg:top-24 lg:col-start-2 lg:row-start-1"
               aria-labelledby="work-heading"
             >
-              <p class="text-sm font-bold text-signal">업무 활용</p>
               <h2
                 id="work-heading"
-                class="mt-1 text-2xl font-extrabold tracking-[-0.025em]"
+                class="mt-1 text-xl font-extrabold tracking-[-0.025em]"
               >
-                WORK
+                업무에 바로 쓰는 글
               </h2>
               <p class="mt-2 text-sm leading-6 text-muted-foreground">
-                업무에 활용할 글을 골랐습니다.
+                도입 조건과 실행 절차를 확인할 수 있는 글입니다.
               </p>
               <ol class="mt-5 divide-y divide-border">
                 {workPosts.map((post, index) => (
@@ -74,34 +175,6 @@ const latestPosts = publishedPosts.slice(0, SITE.postPerIndex);
               </ol>
             </aside>
           )}
-
-          <section
-            id="recent-posts"
-            class="min-w-0 lg:col-start-1 lg:row-start-1"
-          >
-            <div class="mb-5 flex items-end justify-between gap-4">
-              <div>
-                <h2 class="text-3xl font-extrabold tracking-[-0.035em] sm:text-4xl">
-                  전체 아티클
-                </h2>
-                <p class="mt-2 text-sm leading-6 text-muted-foreground">
-                  최신 브리핑을 확인하세요.
-                </p>
-              </div>
-              <LinkButton
-                href={`${import.meta.env.BASE_URL}posts/`}
-                class="shrink-0 text-sm font-semibold text-accent"
-              >
-                전체 글
-                <IconArrowRight class="inline-block rtl:-rotate-180" />
-              </LinkButton>
-            </div>
-            <ul>
-              {latestPosts.map(data => (
-                <Card variant="h3" {...data} />
-              ))}
-            </ul>
-          </section>
         </div>
       )
     }

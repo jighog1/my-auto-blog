@@ -1,0 +1,27 @@
+name: Monthly editorial report
+
+on:
+  schedule:
+    - cron: "37 0 1 * *"
+  workflow_dispatch:
+    inputs:
+      month:
+        description: "한국 시간 집계 월 (YYYY-MM, 생략하면 지난달)"
+        required: false
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  summarize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Summarize publishing runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MONTH: ${{ inputs.month }}
+        run: python3 bot/publishing_metrics.py month --month "$MONTH" >> "$GITHUB_STEP_SUMMARY"
