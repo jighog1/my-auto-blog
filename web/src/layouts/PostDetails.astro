@@ -143,7 +143,7 @@ const nextPost =
               <span>약 {readingMinutes}분</span>
             </div>
 
-            <div
+            <details
               class:list={[
                 "mt-6 border-s-2 px-4 py-3 text-sm leading-6",
                 qualityPolicyApplied
@@ -151,7 +151,7 @@ const nextPost =
                   : "border-border bg-muted text-muted-foreground",
               ]}
             >
-              <strong class="block text-foreground">
+              <summary class="cursor-pointer font-semibold text-foreground">
                 {
                   qualityPolicyApplied
                     ? isAIGenerated
@@ -159,7 +159,7 @@ const nextPost =
                       : "자료와 검토 범위"
                     : "품질정책 도입 전 콘텐츠"
                 }
-              </strong>
+              </summary>
               <span>
                 {
                   qualityPolicyApplied
@@ -167,11 +167,13 @@ const nextPost =
                       ? "확인한 자료를 바탕으로 작성했습니다. 글의 출처와 적용 조건을 함께 확인해 주세요."
                       : reviewStatus === "human-reviewed"
                         ? "AI를 보조 도구로 사용하고 사람이 출처와 결론을 검토한 글입니다."
-                        : "AI가 제공된 자료로 초안을 만들고 출처·중복·구조를 자동 검사했습니다. 직접 사용하거나 전문가가 검토했다는 의미는 아닙니다."
+                        : reviewStatus === "automated"
+                          ? "AI가 초안을 작성하고 출처·중복·구조를 자동 검사했습니다."
+                          : "AI를 활용해 본문을 작성했습니다. 아래 참고자료에서 안내와 사실을 확인할 수 있습니다."
                     : "현행 품질정책 적용 전에 작성되었습니다. 중요한 판단에는 참고자료와 최신 정보를 다시 확인해 주세요."
                 }
               </span>
-            </div>
+            </details>
 
             {
               displayImageUrl && (

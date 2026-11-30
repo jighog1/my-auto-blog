@@ -7,7 +7,7 @@ import logging
 import os
 import re
 from zoneinfo import ZoneInfo
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import feedparser
 import requests
@@ -57,7 +57,10 @@ def is_approved_source(category, url):
     if category == "life":
         return host == "festival.seoul.go.kr" and path == "/festival/main/festivalView.do" and bool(re.fullmatch(r"festacode=\d+", parts.query))
     if category == "trends":
-        return host in {"mods.go.kr", "www.mods.go.kr"} and path == "/board.es" and "act=view" in parts.query and "list_no=" in parts.query
+        params = parse_qs(parts.query)
+        numbers = params.get("list_no", [])
+        return (host in {"mods.go.kr", "www.mods.go.kr"} and path == "/board.es"
+                and params.get("act") == ["view"] and len(numbers) == 1 and numbers[0].isdigit())
     return False
 
 
@@ -311,6 +314,7 @@ def collect_candidates(category, excluded_urls=(), limit=5):
     excluded = {normalize_source_url(url) for url in excluded_urls}
     notes = _operator_notes(category)
     seen, results = set(), []
+    fetched = unavailable = 0
     try:
         leads = desks[category]()
     except (requests.RequestException, ValueError) as error:
@@ -327,8 +331,10 @@ def collect_candidates(category, excluded_urls=(), limit=5):
         try:
             raw = _get(url)
         except (requests.RequestException, ValueError) as error:
+            unavailable += 1
             logging.warning("Source unavailable %s: %s", url, error)
             continue
+        fetched += 1
         if not raw:
             continue
         container = (
@@ -376,4 +382,6 @@ def collect_candidates(category, excluded_urls=(), limit=5):
         results.append(candidate)
         if len(results) >= limit:
             break
+    if unavailable and not fetched:
+        raise SourceUnavailable(f"No reachable article pages for {category}")
     return results

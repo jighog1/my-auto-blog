@@ -38,6 +38,18 @@ class SourceDeskTests(unittest.TestCase):
         with mock.patch.object(sources, "_get", return_value=listing):
             self.assertEqual(collector.collect_candidates("life"), [])
 
+    def test_same_statistics_release_across_list_pages(self):
+        base = "https://mods.go.kr/board.es?act=view&list_no=447696"
+        self.assertEqual(collector.normalize_source_url(base + "&tag=&nPage=2"), base)
+        self.assertFalse(collector.is_approved_source("trends", base.replace("act=", "unused_act=")))
+
+    def test_article_transport_outage_is_not_a_healthy_empty_day(self):
+        url = "https://github.blog/changelog/2026-11-25-example"
+        with mock.patch.object(sources, "_it_leads", return_value=[("Example", url)]), \
+                mock.patch.object(sources, "_get", side_effect=sources.requests.Timeout):
+            with self.assertRaises(collector.SourceUnavailable):
+                collector.collect_candidates("it")
+
     def test_approved_document_body_is_preserved_and_excerpt_is_bounded(self):
         url = "https://docs.github.com/en/copilot/how-tos/example"
         raw = '<html><nav>Unrelated navigation</nav><div class="markdown-body">GitHub Copilot repository instructions tell Copilot how to work in this repository. ' + ('Repository owners can configure custom instructions for code review. ' * 30) + '</div></html>'

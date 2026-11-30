@@ -22,6 +22,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          # A queued or retried run must see articles already merged on its branch.
+          ref: ${{ github.ref_name }}
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -36,41 +39,70 @@ jobs:
       - name: Validate bot
         run: |
           python -m compileall -q bot
-          python bot/test_quality.py
+          python -m unittest discover -s bot -p 'test_*.py'
 
       - name: Generate validated post
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-        run: python bot/main.py
+          OPERATOR_NOTES: ${{ secrets.FIVEJH_OPERATOR_NOTES_JSON }}
+          FIVEJH_RUN_REPORT: ${{ runner.temp }}/editorial-generation.json
+        id: generate
+        run: |
+          if [[ -n "$OPERATOR_NOTES" ]]; then
+            export BOT_OPERATOR_NOTES_FILE="$RUNNER_TEMP/operator-notes.json"
+            (umask 077 && printf '%s' "$OPERATOR_NOTES" > "$BOT_OPERATOR_NOTES_FILE")
+          fi
+          unset OPERATOR_NOTES
+          python bot/main.py
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          status = json.loads(Path(os.environ["FIVEJH_RUN_REPORT"]).read_text())["status"]
+          if status not in ("held", "generated"):
+              raise SystemExit("Unexpected editorial result")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"status={status}", file=output)
+          PY
 
       - name: Create or update publishing pull request
+        if: steps.generate.outputs.status == 'generated'
         id: create-pr
         uses: peter-evans/create-pull-request@v8
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          commit-message: "[Auto] AI 브리핑룸 게시물 작성"
-          title: "검증된 AI 브리핑룸 게시물"
+          add-paths: web/src/data/blog/*.md
+          commit-message: "[Auto] fivejh 기사 발행"
+          title: "fivejh 자동 발행"
           body: |
             ## 자동 발행
 
-            RSS와 검색 출처를 기반으로 생성되고 품질검사를 통과한 글입니다.
-            이 PR은 워크플로에서 즉시 병합되며 `main` 배포 워크플로가 GitHub Pages에 반영합니다.
-
-            검증 항목:
-            - GPT-6 Luna 단일 모델 사용
-            - 직접 출처 1곳을 포함한 서로 다른 도메인 2곳 이상의 근거
-            - 본문 속 원문 인용 2개 이상 및 태그 3개 이상
-            - 제목 52자 이하 및 과장 표현 제외
-            - 사실·판단 분리 및 재사용 가능한 실무 도구 포함
-            - 최근 글과 중복되는 주제 차단
-            - 제공된 HTTP(S) 원문 출처만 사용
-            - 참고자료 섹션 자동 생성
+            분야별 작성 규칙과 원문 근거 검사를 통과한 기사입니다.
+            워크플로가 즉시 병합하고 GitHub Pages에 배포합니다.
           branch: auto-post-draft
           delete-branch: true
 
       - name: Merge validated pull request
+        id: merge
         if: steps.create-pr.outputs.pull-request-number != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_URL: ${{ steps.create-pr.outputs.pull-request-url }}
         run: gh pr merge "$PR_URL" --squash --delete-branch
+
+      - name: Record publishing result
+        if: always()
+        env:
+          FIVEJH_RUN_REPORT: ${{ runner.temp }}/editorial-generation.json
+          FIVEJH_EVENT: ${{ runner.temp }}/publishing-event.json
+          JOB_STATUS: ${{ job.status }}
+          MERGE_STATUS: ${{ steps.merge.outcome }}
+          PR_NUMBER: ${{ steps.create-pr.outputs.pull-request-number }}
+        run: python bot/publishing_metrics.py record
+
+      - name: Save publishing result
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: publishing-event-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/publishing-event.json
+          retention-days: 90

@@ -3,7 +3,7 @@
 import html
 import ipaddress
 import re
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sources import SourceUnavailable, collect_candidates, is_approved_source
 from sources import fetch_source_excerpt as _approved_excerpt
@@ -37,7 +37,12 @@ def normalize_source_url(value):
                 return None
     except ValueError:
         return None
-    return urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), parsed.path or "", parsed.query or "", ""))
+    query = parsed.query
+    if hostname in {"mods.go.kr", "www.mods.go.kr"} and parsed.path == "/board.es":
+        # Pagination and list filters do not identify the release itself.
+        query = urlencode([(k, v) for k, v in parse_qsl(query, keep_blank_values=True)
+                           if k not in {"nPage", "tag", "ref_bid"}])
+    return urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), parsed.path or "", query, ""))
 
 
 def source_hostname(value):
