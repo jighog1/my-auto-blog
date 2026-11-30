@@ -140,6 +140,16 @@ class EditorialTests(unittest.TestCase):
         with self.assertRaisesRegex(main.QualityHold, "존재하지 않는"):
             main.assemble_draft(post, passages)
 
+    def test_repeated_comparison_in_fact_and_prose_is_held(self):
+        post = draft("trends")
+        post["claims"][0]["text"] = "상향은 16.9%, 하향은 16.1%였습니다."
+        post["body"] = "상향 16.9%, 하향 16.1%로 차이가 납니다. [[C1]]"
+        passages = {"S1.1": {"url": URL, "quote": QUOTE}}
+        with self.assertRaisesRegex(main.QualityHold, "비교 수치가 중복"):
+            main.assemble_draft(post, passages)
+        post["body"] = "[[C1]] 변화 폭과 현재 비중을 구분해 보세요."
+        self.assertIn("[원문]", main.assemble_draft(post, passages)["body"])
+
     def test_second_slot_different_desk_and_daily_cap(self):
         self.published("life", source="https://other.example/old")
         self.assertEqual(main.desk_order(main.get_recent_posts_info())[0], "it")
