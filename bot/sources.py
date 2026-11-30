@@ -377,6 +377,8 @@ def collect_candidates(category, excluded_urls=(), limit=5):
             if not re.search(r"20\d\d년|20\d\d\.\s*\d+", body):
                 continue
         candidate = _candidate(title, url, body)
+        if category == "trends":
+            candidate["sources"][0]["published_on"] = posted[1]
         if url in notes:
             candidate["note"] = notes[url]
         results.append(candidate)
